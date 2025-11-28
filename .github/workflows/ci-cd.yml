@@ -1,0 +1,103 @@
+# .github/workflows/ci-cd.yml
+name: Build, Push and Deploy
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  DOCKERHUB_REPO_FRONTEND: YOUR_DOCKERHUB_USERNAME/frontend
+  DOCKERHUB_REPO_BACKEND: YOUR_DOCKERHUB_USERNAME/backend
+  REMOTE_COMPOSE_PATH: /home/ubuntu/deploy
+  GITHUB_REPO: https://github.com/ganeshchinthakunta
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v2
+        with:
+          username: ${{{{ secrets.DOCKERHUB_USERNAME }}}}
+          password: ${{{{ secrets.DOCKERHUB_TOKEN }}}}
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          push: true
+          tags: ${{{{ env.DOCKERHUB_REPO_FRONTEND }}}}:latest
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          push: true
+          tags: ${{{{ env.DOCKERHUB_REPO_BACKEND }}}}:latest
+
+      - name: SSH deploy to VM (pull images & restart)
+        uses: appleboy/ssh-action@v0.1.7
+        with:
+          host: ${{{{ secrets.SSH_HOST }}}}
+          username: ${{{{ secrets.SSH_USER }}}}
+          key: ${{{{ secrets.SSH_KEY }}}}
+          port: ${{{{ secrets.SSH_PORT || 22 }}}}
+          script: |
+            set -e
+            mkdir -p ${{{{ env.REMOTE_COMPOSE_PATH }}}}
+            cd ${{{{ env.REMOTE_COMPOSE_PATH }}}}
+            # download latest remote compose if not present
+            if [ ! -f docker-compose.yml ]; then
+              cat > docker-compose.yml <<'EOL'
+version: "3.8"
+services:
+  mongodb:
+    image: mongo:6.0
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+
+  backend:
+    image: ${{ secrets.DOCKERHUB_USERNAME }}/backend:latest
+    restart: unless-stopped
+    environment:
+      - MONGO_URL=mongodb://mongodb:27017/mean-db
+      - PORT=3000
+    depends_on:
+      - mongodb
+    ports:
+      - "3000:3000"
+
+  frontend:
+    image: ${{ secrets.DOCKERHUB_USERNAME }}/frontend:latest
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "8080:80"
+
+  nginx:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+
+volumes:
+  mongo-data:
+
+EOL
+            fi
+            docker compose pull
+            docker compose up -d --remove-orphans
